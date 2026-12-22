@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useCallback } from "react";
 import { useUIStore } from "@/store/useUIStore";
+import { AVAILABILITY } from "@/lib/site";
 import Link from "next/link";
 import gsap from "gsap";
 import { MorphSVGPlugin } from "gsap/MorphSVGPlugin";
@@ -30,7 +31,7 @@ function getRoundedRectPath(x: number, y: number, w: number, h: number, r: numbe
 }
 
 export function MenuOverlay() {
-  const { isMenuOpen, closeMenu } = useUIStore();
+  const { isMenuOpen, closeMenu, openBrief } = useUIStore();
   const [isVisible, setIsVisible] = useState(false);
   const [dimensions, setDimensions] = useState({ width: 1200, height: 800 });
 
@@ -286,7 +287,8 @@ export function MenuOverlay() {
   const navLinks = [
     { name: "works", href: "/" },
     { name: "about", href: "/about" },
-    { name: "contact", href: "mailto:isshaaannn@gmail.com" },
+    { name: "contact", href: "mailto:isshhaaannn@gmail.com" },
+    { name: "book", href: "#book" },
   ];
 
   return (
@@ -359,7 +361,14 @@ export function MenuOverlay() {
             >
               <Link
                 href={item.href}
-                onClick={closeMenu}
+                onClick={(e) => {
+                  if (item.href === "#book") {
+                    e.preventDefault();
+                    openBrief();
+                    return;
+                  }
+                  closeMenu();
+                }}
                 className="text-6xl sm:text-7xl md:text-8xl font-bold tracking-tight transition-all duration-300 flex items-center group font-sans relative text-[#100f0c] pointer-events-auto"
               >
                 {/* Unclipped circular hover dot with power2.out easing */}
@@ -379,12 +388,20 @@ export function MenuOverlay() {
           ref={footerRef}
           className="flex flex-col sm:flex-row justify-between items-start sm:items-end gap-6 w-full pt-4 border-t border-[#100f0c]/10"
         >
-          <a
-            href="mailto:isshaaannn@gmail.com"
-            className="text-sm font-sans text-[#100f0c]/75 hover:text-[#100f0c] transition-colors pointer-events-auto"
-          >
-            isshaaannn@gmail.com
-          </a>
+          <div className="flex flex-col gap-1.5">
+            {AVAILABILITY && (
+              <span className="inline-flex items-center gap-2 text-xs text-[#100f0c]/70">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#1fbf6a]" aria-hidden="true" />
+                {AVAILABILITY}
+              </span>
+            )}
+            <a
+              href="mailto:isshhaaannn@gmail.com"
+              className="text-sm font-sans text-[#100f0c]/75 hover:text-[#100f0c] transition-colors pointer-events-auto"
+            >
+              isshhaaannn@gmail.com
+            </a>
+          </div>
 
           <div className="flex gap-2">
             {[

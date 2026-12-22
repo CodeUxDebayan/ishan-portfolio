@@ -21,6 +21,9 @@ import {
 if (typeof window !== "undefined") {
   Cache.enabled = true;
 }
+import { sfx } from "@/lib/sfx";
+import { beatLevel } from "@/lib/beat";
+import { useUIStore } from "@/store/useUIStore";
 import {
   Suspense,
   type MutableRefObject,
@@ -37,6 +40,8 @@ export interface Spiral3DSlide {
   src: string;
   /** Accessible description for the image. */
   alt: string;
+  /** Extra frames of the same project, cycled while the tile is hovered. */
+  slides?: string[];
   /** Optional associated project data object */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   project?: any;
@@ -50,6 +55,8 @@ export interface Spiral3DSliderProps {
   /** Callback when hovering over a slide. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   onHover?: (project: any | null) => void;
+  /** Changing this value spins the helix (e.g. when a filter changes). */
+  spinKey?: string;
   /** Additional classes for the WebGL stage. */
   className?: string;
   /** Maximum horizontal radius of the spiral in pixels. */
@@ -80,11 +87,14 @@ export interface Spiral3DSliderProps {
 
 const vertexShader = `
   uniform float uBend;
+  uniform float uVel;
   varying vec2 vUv;
 
   void main() {
     vUv = uv;
     vec3 transformed = position;
+    // Speed stretch: fast spins elongate the tiles along the travel axis.
+    transformed.y *= 1.0 + min(abs(uVel) * 0.06, 0.28);
     float curve = 1.0 - cos(position.x * 3.14159265);
     transformed.z -= curve * uBend;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
@@ -97,6 +107,7 @@ const fragmentShader = `
   uniform float uPlaneAspect;
   uniform float uBlur;
   uniform float uDim;
+  uniform float uVel;
   varying vec2 vUv;
 
   vec2 coverUv(vec2 uv) {
@@ -112,6 +123,8 @@ const fragmentShader = `
   void main() {
     vec2 uv = coverUv(vUv);
     vec2 stepSize = vec2(0.005) * uBlur;
+    // Motion blur along the direction of travel, proportional to spin speed.
+    stepSize.y += min(abs(uVel) * 0.0035, 0.03);
     vec4 color = texture2D(uTexture, uv) * 0.23;
 
     color += texture2D(uTexture, uv + vec2(stepSize.x, 0.0)) * 0.12;
@@ -125,11 +138,10 @@ const fragmentShader = `
     color += texture2D(uTexture, uv + stepSize) * 0.025;
     color += texture2D(uTexture, uv - stepSize) * 0.025;
 
-    float luminance = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
-    color.rgb = mix(vec3(luminance), color.rgb, 1.18);
-    color.rgb = (color.rgb - 0.5) * 1.08 + 0.5;
+    // No grading: the work shows in its own colours. Only distant tiles dim.
     float brightness = clamp(uDim, 0.15, 1.0);
     gl_FragColor = vec4(clamp(color.rgb * brightness, 0.0, 1.0), 1.0);
+    #include <colorspace_fragment>
   }
 `;
 
@@ -187,6 +199,7 @@ interface SpiralSceneProps {
   reducedMotionRef: MutableRefObject<boolean>;
   lastInteractionRef: MutableRefObject<number>;
   isDragSuppressedRef: MutableRefObject<boolean>;
+  quietUntilRef: MutableRefObject<number>;
   onSelect?: (id: string) => void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   onHover?: (project: any | null) => void;
@@ -207,6 +220,7 @@ function SpiralScene({
   reducedMotionRef,
   lastInteractionRef,
   isDragSuppressedRef,
+  quietUntilRef,
   onSelect,
   onHover,
 }: SpiralSceneProps) {
@@ -221,6 +235,17 @@ function SpiralScene({
 
   const { gl, viewport } = useThree();
   const progress = useRef(0);
+  const velocity = useRef(0);
+  const redline = useRef(0);
+  const revved = useRef(false);
+  const hovered = useRef<number | null>(null);
+  const slideTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const baseTextures = useRef<(Texture | null)[]>([]);
+  // One GPU texture per image URL, shared by every tile and reused across filter changes.
+  const textureCache = useRef(new Map<string, Texture>());
+  const baseUrls = useRef(new Set<string>());
+  // Slideshow-only textures, oldest first; capped so hovering many tiles can't exhaust GPU memory.
+  const slideLru = useRef<string[]>([]);
   const meshes = useRef<(Mesh | null)[]>([]);
   const materials = useRef<(ShaderMaterial | null)[]>([]);
 
@@ -236,6 +261,7 @@ function SpiralScene({
         uBlur: { value: 0 },
         uDim: { value: 1.0 },
         uBend: { value: 0 },
+        uVel: { value: 0 },
       })),
     [cardAspectRatio, placeholderTex, sceneItems],
   );
@@ -244,6 +270,25 @@ function SpiralScene({
   useEffect(() => {
     let isMounted = true;
     const loader = new TextureLoader();
+
+    // The tile set changed (e.g. a filter): per-index state belongs to the old set.
+    if (slideTimer.current) clearInterval(slideTimer.current);
+    slideTimer.current = null;
+    hovered.current = null;
+    baseTextures.current = [];
+
+    const applyBase = (index: number, tex: Texture) => {
+      baseTextures.current[index] = tex;
+      const mat = materials.current[index];
+      if (hovered.current === index) return; // a slideshow restores the base on leave
+      if (mat) {
+        mat.uniforms.uTexture.value = tex;
+        mat.uniforms.uImageAspect.value = imageAspect(tex);
+      } else if (uniforms[index]) {
+        uniforms[index].uTexture.value = tex;
+        uniforms[index].uImageAspect.value = imageAspect(tex);
+      }
+    };
 
     // Prioritize visible items first (expanding outwards from center 0), then the rest
     const total = sceneItems.length;
@@ -271,9 +316,16 @@ function SpiralScene({
       const index = queue.shift();
       if (index === undefined) return;
 
-      activeLoads++;
       const item = sceneItems[index];
+      baseUrls.current.add(item.src);
+      const cached = textureCache.current.get(item.src);
+      if (cached) {
+        applyBase(index, cached);
+        loadNext();
+        return;
+      }
 
+      activeLoads++;
       loader.load(
         item.src,
         (loadedTex) => {
@@ -287,13 +339,14 @@ function SpiralScene({
           loadedTex.anisotropy = Math.min(4, gl.capabilities.getMaxAnisotropy());
           loadedTex.needsUpdate = true;
 
-          const mat = materials.current[index];
-          if (mat) {
-            mat.uniforms.uTexture.value = loadedTex;
-            mat.uniforms.uImageAspect.value = imageAspect(loadedTex);
-          } else if (uniforms[index]) {
-            uniforms[index].uTexture.value = loadedTex;
-            uniforms[index].uImageAspect.value = imageAspect(loadedTex);
+          // Another tile may have loaded the same URL meanwhile: keep one texture.
+          const existing = textureCache.current.get(item.src);
+          if (existing) {
+            loadedTex.dispose();
+            applyBase(index, existing);
+          } else {
+            textureCache.current.set(item.src, loadedTex);
+            applyBase(index, loadedTex);
           }
 
           activeLoads--;
@@ -336,7 +389,26 @@ function SpiralScene({
     const ease = reducedMotionRef.current
       ? 1
       : 1 - Math.pow(1 - smoothing, frameScale);
+    const before = progress.current;
     progress.current += (targetProgressRef.current - progress.current) * ease;
+    // Smoothed spin speed in slides per second (0 under reduced motion).
+    const instVel = reducedMotionRef.current ? 0 : (progress.current - before) / Math.max(safeDelta, 1e-3);
+    velocity.current += (instVel - velocity.current) * 0.18;
+
+    // Rhythm: the helix breathes with the music's kick (sound on, motion allowed).
+    const beat = reducedMotionRef.current ? 0 : beatLevel(useUIStore.getState().isAudioPlaying);
+    const pulse = 1 + beat * 0.045;
+
+    // Machine: very fast throws hit the "redline" (edge flash + a rev).
+    const speed = Math.abs(velocity.current);
+    const quiet = performance.now() < quietUntilRef.current; // automatic filter spins don't redline
+    const red = reducedMotionRef.current || quiet ? 0 : Math.min(1, Math.max(0, (speed - 2.6) / 3));
+    if (Math.abs(red - redline.current) > 0.02) {
+      redline.current = red;
+      document.documentElement.style.setProperty("--redline", red.toFixed(2));
+    }
+    
+    if (red === 0) revved.current = false;
 
     const factor = Math.max(viewport.factor, 1);
     const planeWidth = Math.min(cardWidth / factor, viewport.width * 0.225);
@@ -366,7 +438,11 @@ function SpiralScene({
         Math.cos(angle) * 2.55,
       );
       mesh.rotation.set(0, Math.sin(angle) * -1.12, 0);
-      mesh.scale.set(planeWidth * scale, planeHeight * scale, 1);
+      // Each tile keeps its image's real shape (4:5 carousels, 16:9 thumbnails...)
+      // at roughly the same visual area as the original 3:2 card.
+      const aspect = Math.min(Math.max(material.uniforms.uImageAspect!.value as number, 0.5), 2.2);
+      const k = Math.sqrt(planeWidth * planeHeight);
+      mesh.scale.set(k * Math.sqrt(aspect) * scale * pulse, (k / Math.sqrt(aspect)) * scale * pulse, 1);
 
       // Middle 3 cards (|position| <= 1.25) are unblurred & 100% bright.
       const distFromMiddle3 = Math.max(0, Math.abs(position) - 1.25);
@@ -375,10 +451,77 @@ function SpiralScene({
 
       material.uniforms.uBlur!.value = effectiveBlur;
       material.uniforms.uDim!.value = effectiveDim;
-      material.uniforms.uBend!.value = planeWidth * bend;
-      material.uniforms.uPlaneAspect!.value = cardAspectRatio;
+      // The focused tile sits flat so its composition reads undistorted.
+      material.uniforms.uBend!.value = planeWidth * bend * Math.min(1, Math.abs(position));
+      material.uniforms.uPlaneAspect!.value = material.uniforms.uImageAspect!.value; // no cropping
+      material.uniforms.uVel!.value = velocity.current;
     });
   });
+
+  // Hover slideshow: flip through a project's own slides, like swiping a carousel.
+  const setTileTexture = (index: number, tex: Texture) => {
+    const mat = materials.current[index];
+    if (!mat) return;
+    mat.uniforms.uTexture.value = tex;
+    mat.uniforms.uImageAspect.value = imageAspect(tex);
+  };
+  const loadCached = (url: string, done: (tex: Texture) => void) => {
+    const hit = textureCache.current.get(url);
+    if (hit) return done(hit);
+    new TextureLoader().load(url, (tex) => {
+      const raced = textureCache.current.get(url);
+      if (raced) { tex.dispose(); return done(raced); }
+      tex.colorSpace = SRGBColorSpace;
+      tex.minFilter = LinearFilter;
+      tex.magFilter = LinearFilter;
+      tex.needsUpdate = true;
+      textureCache.current.set(url, tex);
+      if (!baseUrls.current.has(url)) {
+        slideLru.current.push(url);
+        // Evict the oldest slideshow textures beyond the cap (never a tile's own cover).
+        while (slideLru.current.length > 24) {
+          const old = slideLru.current.shift()!;
+          const oldTex = textureCache.current.get(old);
+          const inUse = materials.current.some((m) => m?.uniforms.uTexture.value === oldTex);
+          if (oldTex && !inUse && !baseUrls.current.has(old)) {
+            oldTex.dispose();
+            textureCache.current.delete(old);
+          } else if (inUse) {
+            slideLru.current.push(old);
+            break;
+          }
+        }
+      }
+      done(tex);
+    });
+  };
+  function startSlideshow(index: number) {
+    hovered.current = index;
+    const slides = sceneItems[index]?.slides ?? [];
+    if (slides.length < 2 || reducedMotionRef.current) return;
+    let frame = 0;
+    slides.slice(1, 4).forEach((u) => loadCached(u, () => {})); // warm the next few frames
+    slideTimer.current = setInterval(() => {
+      if (hovered.current !== index) return;
+      frame = (frame + 1) % slides.length;
+      loadCached(slides[frame]!, (tex) => {
+        if (hovered.current === index) setTileTexture(index, tex);
+      });
+    }, 650);
+  }
+  function stopSlideshow() {
+    if (slideTimer.current) clearInterval(slideTimer.current);
+    slideTimer.current = null;
+    const index = hovered.current;
+    hovered.current = null;
+    if (index == null) return;
+    const base = baseTextures.current[index] ?? textureCache.current.get(sceneItems[index]?.src ?? "");
+    if (base) setTileTexture(index, base);
+  }
+  useEffect(() => () => {
+    if (slideTimer.current) clearInterval(slideTimer.current);
+    document.documentElement.style.setProperty("--redline", "0"); // never leave the glow on
+  }, []);
 
   return (
     <>
@@ -393,15 +536,24 @@ function SpiralScene({
             e.stopPropagation();
             // Suppress accidental click if user was dragging/spinning
             if (isDragSuppressedRef.current) return;
-            if (item.id) onSelect?.(item.id);
+            if (item.id) {
+              sfx.open();
+              onSelect?.(item.id);
+            }
           }}
           onPointerOver={(e) => {
             e.stopPropagation();
             document.body.style.cursor = "pointer";
+            if (hovered.current !== index) {
+              stopSlideshow();
+              startSlideshow(index);
+              sfx.tick();
+            }
             if (item.project) onHover?.(item.project);
           }}
           onPointerOut={() => {
             document.body.style.cursor = "auto";
+            stopSlideshow();
             onHover?.(null);
           }}
         >
@@ -440,6 +592,7 @@ export function Spiral3DSlider({
   bend = 0.17,
   fov = 44,
   ariaLabel = "Spiral image gallery",
+  spinKey,
 }: Spiral3DSliderProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const targetProgress = useRef(0);
@@ -454,10 +607,21 @@ export function Spiral3DSlider({
   const totalDragDist = useRef(0);
   const isDragSuppressed = useRef(false);
 
+  // A filter change spins the helix a few turns so the new set "deals in".
+  const firstSpin = useRef(true);
+  const quietUntil = useRef(0);
+  useEffect(() => {
+    if (firstSpin.current) { firstSpin.current = false; return; }
+    quietUntil.current = performance.now() + 1800;
+    targetProgress.current += 9;
+    lastInteraction.current = performance.now();
+  }, [spinKey]);
+
   // Keyboard navigation (Arrow keys)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (document.body.dataset.inspect) return; // inspect view owns the arrow keys
       if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
         targetProgress.current += 1;
         lastInteraction.current = performance.now();
@@ -595,6 +759,7 @@ export function Spiral3DSlider({
                 reducedMotionRef={reducedMotion}
                 lastInteractionRef={lastInteraction}
                 isDragSuppressedRef={isDragSuppressed}
+                quietUntilRef={quietUntil}
                 onSelect={onSelect}
                 onHover={onHover}
               />

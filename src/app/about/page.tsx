@@ -9,18 +9,19 @@ import { Project } from "@/components/3d/HelixCanvas";
 import { ThreeDPaper } from "@/components/3d/ThreeDPaper";
 import { Signature } from "@/components/ui/signature";
 import { ScrollToTop } from "@/components/ui/ScrollToTop";
+import { BookButton } from "@/components/BookButton";
 
 export const metadata: Metadata = {
   title: "About",
   description:
-    "Meet Ishan Mitra — digital designer shaping bold brand identities, performance creatives, and 3D visual systems.",
+    "Meet Ishan Mitra — art director and creative designer shaping bold brand identities, performance creative, and 3D visual systems.",
   alternates: {
     canonical: "/about",
   },
   openGraph: {
     title: "About | Ishan Mitra",
     description:
-      "Meet Ishan Mitra — digital designer shaping bold brand identities, performance creatives, and 3D visual systems.",
+      "Meet Ishan Mitra — art director and creative designer shaping bold brand identities, performance creative, and 3D visual systems.",
     url: "https://ishan.vryks.com/about",
   },
 };
@@ -43,19 +44,24 @@ export default function AboutPage() {
       {/* Footer / Social Links */}
       <IconTrail>
         <div className="max-w-6xl mx-auto px-6 flex flex-col items-center justify-center gap-8 w-full z-10">
+          <BookButton className="inline-flex items-center gap-2.5 bg-[#F2EEE5] text-[#100f0c] font-medium rounded-full px-6 py-3 text-sm md:text-base hover:bg-white transition-colors">
+            <span className="w-2 h-2 rounded-full bg-[#100f0c]" aria-hidden="true" />
+            book a 30-min call
+          </BookButton>
           <a
-            href="mailto:isshaaannn@gmail.com"
-            className="inline-flex items-center justify-center transition-all mb-4 group"
+            href="mailto:isshhaaannn@gmail.com"
+            className="inline-flex max-w-full items-center justify-center transition-all mb-4 group"
             aria-label="Email Ishan"
           >
             <Signature
-              text="isshaaannn@gmail.com"
+              text="isshhaaannn@gmail.com"
               fontSize={35}
               color="#F2EEE5"
               fontUrl="/fonts/helvetica-255/Helvetica-Bold.ttf"
               inView={true}
               once={false}
               replayOnHover={true}
+              className="max-w-full h-auto"
             />
           </a>
 
